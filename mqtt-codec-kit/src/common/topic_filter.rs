@@ -32,11 +32,9 @@ fn is_invalid_topic_filter(topic: &str) -> bool {
         return true;
     }
 
-    // TODO: starts_with('#')
-    // if topic.starts_with('#') {
-    //     return true;
-    // }
-
+    // MQTT-4.7.1-2: '#' must be the last character and must occupy a whole level.
+    // A plain "#" is therefore valid; the level-by-level loop below rejects "#/x" and
+    // embedded forms such as "sport#". A blanket starts_with('#') check would be wrong.
     let topic = if let Some((_, topic)) = topic_filter_shared_info(topic) {
         topic
     } else {
@@ -337,6 +335,27 @@ mod test {
         let topic = "$share/".to_owned();
         let t = TopicFilter::new(topic).unwrap();
         println!("{}", t.is_shared())
+    }
+
+    #[test]
+    fn multi_level_wildcard_must_be_the_last_whole_level() {
+        // A bare '#' and '#' after a level separator are both legal [MQTT-4.7.1-2].
+        for valid in ["#", "sport/#", "+/#", "$share/group/#"] {
+            assert!(TopicFilter::new(valid).is_ok(), "{valid} should be valid");
+        }
+        // Any further level after '#', or '#' embedded in a level, is illegal.
+        for invalid in [
+            "#/sport",
+            "sport/#/ranking",
+            "sport#",
+            "#sport",
+            "$share/g/#/x",
+        ] {
+            assert!(
+                TopicFilter::new(invalid).is_err(),
+                "{invalid} should be invalid"
+            );
+        }
     }
 
     #[test]

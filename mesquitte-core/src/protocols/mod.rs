@@ -16,6 +16,7 @@ pub enum Error {
     #[error("server disconnected.")]
     ServerDisconnect,
     #[error("Invalid Topic : {0}")]
+    #[allow(dead_code)]
     Topic(String),
     #[error("New Client : {0} ")]
     DupClient(String),

@@ -238,6 +238,9 @@ impl ConnackProperties {
         if self.subscription_identifiers_available.is_some() {
             len += 1 + 1;
         }
+        if self.shared_subscription_available.is_some() {
+            len += 1 + 1;
+        }
         if self.server_keep_alive.is_some() {
             len += 1 + 2;
         }
@@ -576,5 +579,41 @@ impl Display for ConnackProperties {
             None => write!(f, ", authentication_data: None")?,
         };
         write!(f, "}}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_subscription_available_is_included_in_property_length() {
+        let mut properties = ConnackProperties::default();
+        properties.set_session_expiry_interval(Some(0));
+        properties.set_receive_maximum(Some(65_535));
+        properties.set_max_qos(Some(1));
+        properties.set_retain_available(Some(1));
+        properties.set_max_packet_size(Some(268_435_455));
+        properties.set_assigned_client_identifier(Some("client".to_owned()));
+        properties.set_topic_alias_max(Some(16));
+        properties.set_reason_string(Some("reason".to_owned()));
+        properties.add_user_property("key".to_owned(), "value".to_owned());
+        properties.set_wildcard_subscription_available(Some(1));
+        properties.set_subscription_identifiers_available(Some(1));
+        properties.set_shared_subscription_available(Some(1));
+        properties.set_server_keep_alive(Some(60));
+        properties.set_response_information(Some("response".to_owned()));
+        properties.set_server_reference(Some("reference".to_owned()));
+        properties.set_authentication_method(Some("method".to_owned()));
+        properties.set_authentication_data(Some(vec![1, 2, 3]));
+
+        let mut encoded = Vec::new();
+        properties.encode(&mut encoded).unwrap();
+
+        let mut cursor = std::io::Cursor::new(&encoded[..]);
+        let decoded = ConnackProperties::decode(&mut cursor).unwrap();
+
+        assert_eq!(properties, decoded);
+        assert_eq!(cursor.position(), encoded.len() as u64);
     }
 }

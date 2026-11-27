@@ -21,6 +21,8 @@ pub struct Session {
 
     client_disconnected: bool,
     server_disconnected: bool,
+    /// True when the Will must not be published (clean DISCONNECT or session takeover).
+    will_suppressed: bool,
 }
 
 impl Session {
@@ -39,6 +41,7 @@ impl Session {
 
             client_disconnected: false,
             server_disconnected: false,
+            will_suppressed: false,
         }
     }
 
@@ -62,19 +65,8 @@ impl Session {
         self.keep_alive
     }
 
+    /// Sets the Keep Alive already clamped to the broker bounds by the connection setup.
     pub fn set_keep_alive(&mut self, keep_alive: u16) {
-        // TODO: config: max keep alive?
-        // TODO: config: min keep alive?
-        // let keep_alive = if keep_alive > self.config.max_keep_alive {
-        //     self.server_keep_alive = true;
-        //     self.config.max_keep_alive
-        // } else if keep_alive < self.config.min_keep_alive {
-        //     self.server_keep_alive = true;
-        //     self.config.min_keep_alive
-        // } else {
-        //     keep_alive
-        // };
-
         self.keep_alive = keep_alive;
     }
 
@@ -82,6 +74,7 @@ impl Session {
         self.clean_session
     }
 
+    #[allow(dead_code)]
     pub fn disconnected(&self) -> bool {
         self.client_disconnected || self.server_disconnected
     }
@@ -100,6 +93,14 @@ impl Session {
 
     pub fn set_server_disconnected(&mut self) {
         self.server_disconnected = true
+    }
+
+    pub fn will_suppressed(&self) -> bool {
+        self.will_suppressed
+    }
+
+    pub fn suppress_will(&mut self) {
+        self.will_suppressed = true
     }
 
     pub fn last_will(&self) -> Option<&LastWill> {
@@ -136,7 +137,11 @@ impl Session {
 
     pub fn incr_server_packet_id(&mut self) -> u16 {
         let old_value = self.server_packet_id;
-        self.server_packet_id += 1;
+        self.server_packet_id = self.server_packet_id.wrapping_add(1);
+        if self.server_packet_id == 0 {
+            // Zero is not a valid packet identifier.
+            self.server_packet_id = 1;
+        }
         old_value
     }
 

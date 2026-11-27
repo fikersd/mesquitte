@@ -1,7 +1,7 @@
 use futures::{SinkExt as _, StreamExt as _};
 use kanal::bounded_async;
 use mqtt_codec_kit::{
-    common::{MATCH_ALL_STR, MATCH_ONE_STR, SHARED_PREFIX, SYS_PREFIX},
+    common::{MATCH_ALL_STR, MATCH_ONE_STR, ProtocolLevel, SHARED_PREFIX, SYS_PREFIX},
     v4::{
         control::ConnectReturnCode,
         packet::{ConnackPacket, MqttDecoder, MqttEncoder, PublishPacket, VariablePacket},
@@ -62,6 +62,18 @@ where
             }
         };
 
+        if packet.protocol_name() != "MQTT" || packet.protocol_level() != ProtocolLevel::Version311
+        {
+            // MQTT-3.1.2-2: an unacceptable protocol name/version must be rejected with 0x01.
+            let _ = frame_writer
+                .send(ConnackPacket::new(
+                    false,
+                    ConnectReturnCode::UnacceptableProtocolVersion,
+                ))
+                .await;
+            return;
+        }
+
         if packet.client_identifier().is_empty() && !packet.clean_session() {
             let _ = frame_writer
                 .send(ConnackPacket::new(
@@ -72,7 +84,19 @@ where
             return;
         }
 
-        // TODO: handle auth
+        let config = self.global.config();
+        if !config.is_authenticated(packet.username(), packet.password()) {
+            let return_code = if packet.username().is_some() {
+                ConnectReturnCode::BadUserNameOrPassword
+            } else {
+                ConnectReturnCode::NotAuthorized
+            };
+            let _ = frame_writer
+                .send(ConnackPacket::new(false, return_code))
+                .await;
+            return;
+        }
+
         let client_id = if packet.client_identifier().is_empty() {
             nanoid!()
         } else {
@@ -82,7 +106,7 @@ where
         let mut session = Session::new(&client_id);
         session.set_clean_session(packet.clean_session());
         session.set_username(packet.username().map(|name| name.to_owned()));
-        session.set_keep_alive(packet.keep_alive());
+        session.set_keep_alive(config.clamp_keep_alive(packet.keep_alive()));
 
         if let Some(last_will) = packet.will() {
             let topic_name = last_will.topic();
@@ -102,14 +126,18 @@ where
                 return;
             }
 
-            // TODO: config: retain available
-            // TODO: config: max qos
+            if last_will.qos() > config.max_qos || (last_will.retain() && !config.retain_available)
+            {
+                debug!("handle connect last will exceeds server capabilities");
+                let _ = frame_writer
+                    .send(ConnackPacket::new(false, ConnectReturnCode::NotAuthorized))
+                    .await;
+                return;
+            }
             session.set_last_will(last_will)
         }
 
-        // FIXME: too many clients cause memory leak
-        // TODO: config forward channel size
-        let (forward_tx, forward_rx) = bounded_async(8);
+        let (forward_tx, forward_rx) = bounded_async(config.forward_channel_size());
         let receipt = self
             .global
             .add_client(session.client_id(), forward_tx)
@@ -136,6 +164,11 @@ where
                                     debug!("handle connect unsubscribe old topic failed: {err}");
                                 }
                             }
+                            // A clean session must not inherit any previously queued QoS
+                            // publications or incomplete QoS 2 exchanges.
+                            if let Err(err) = self.global.storage.clear_all(client_id).await {
+                                debug!("handle connect clear session state failed: {err}");
+                            }
 
                             false
                         }
@@ -149,6 +182,9 @@ where
                             {
                                 debug!("handle connect unsubscribe old topic failed: {err}");
                             }
+                        }
+                        if let Err(err) = self.global.storage.clear_all(client_id).await {
+                            debug!("handle connect clear session state failed: {err}");
                         }
 
                         false
@@ -171,8 +207,7 @@ where
         }
 
         debug!("{session}");
-        // TODO: config read write loop size
-        let (read_tx, read_rx) = bounded_async(8);
+        let (read_tx, read_rx) = bounded_async(config.io_channel_size());
         let mut read_task = tokio::spawn(ReadLoop::new(frame_reader, read_tx).read_from_client());
         let mut write_task = tokio::spawn(async {
             WriteLoop::new(frame_writer, read_rx, forward_rx, session, self.global)

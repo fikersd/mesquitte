@@ -26,11 +26,86 @@ pub struct PublishMessage {
     qos: QualityOfService,
     retain: bool,
     dup: bool,
+    /// Time at which the message was received by the broker (unix timestamp in seconds).
+    /// Used to enforce the MQTT 5 Message Expiry Interval for retained/offline messages.
+    created_at: u64,
     #[cfg(feature = "v5")]
     properties: Option<PublishProperties>,
 }
 
 impl PublishMessage {
+    pub fn created_at(&self) -> u64 {
+        self.created_at
+    }
+
+    /// True when the MQTT 5 Message Expiry Interval has elapsed.
+    #[cfg(feature = "v5")]
+    pub fn is_expired(&self) -> bool {
+        self.remaining_expiry_interval() == Some(0)
+    }
+
+    /// A zero expiry interval means the message may be delivered to current subscribers but
+    /// must not be stored for later delivery.
+    #[cfg(feature = "v5")]
+    pub fn expires_immediately(&self) -> bool {
+        self.properties
+            .as_ref()
+            .and_then(PublishProperties::message_expiry_interval)
+            == Some(0)
+    }
+
+    /// True when the message was stored long enough ago that its expiry interval has elapsed.
+    /// A zero interval is excluded here: such messages are still delivered once.
+    #[cfg(feature = "v5")]
+    pub fn is_stale(&self) -> bool {
+        self.properties
+            .as_ref()
+            .and_then(PublishProperties::message_expiry_interval)
+            .is_some_and(|interval| interval > 0)
+            && self.is_expired()
+    }
+
+    /// Remaining Message Expiry Interval, decremented by the time the message spent in the broker.
+    #[cfg(feature = "v5")]
+    pub fn remaining_expiry_interval(&self) -> Option<u32> {
+        let interval = self
+            .properties
+            .as_ref()
+            .and_then(PublishProperties::message_expiry_interval)?;
+        let elapsed = get_unix_ts().saturating_sub(self.created_at);
+        Some(interval.saturating_sub(elapsed.min(u32::MAX as u64) as u32))
+    }
+
+    /// Rewrite the Message Expiry Interval so that downstream clients get the remaining time.
+    #[cfg(feature = "v5")]
+    pub fn refresh_expiry_interval(&mut self) {
+        let remaining = self.remaining_expiry_interval();
+        if let Some(properties) = self.properties.as_mut() {
+            if properties.message_expiry_interval().is_some() {
+                properties.set_message_expiry_interval(remaining);
+            }
+            self.created_at = get_unix_ts();
+        }
+    }
+
+    /// A Subscription Identifier is only ever sent by a server to the subscriber that requested
+    /// it, so any identifier received from a publishing client must be removed.
+    #[cfg(feature = "v5")]
+    pub fn clear_subscription_identifier(&mut self) {
+        if let Some(properties) = self.properties.as_mut() {
+            let mut replacement = PublishProperties::default();
+            replacement.set_payload_format_indicator(properties.payload_format_indicator());
+            replacement.set_message_expiry_interval(properties.message_expiry_interval());
+            replacement.set_response_topic(properties.response_topic().clone());
+            replacement.set_correlation_data(properties.correlation_data().clone().map(|v| v.0));
+            for (key, value) in properties.user_properties() {
+                replacement.add_user_property(key, value);
+            }
+            replacement.set_content_type(properties.content_type().clone());
+            *properties = replacement;
+        }
+    }
+
     pub fn client_id(&self) -> &str {
         &self.client_id
     }
@@ -83,6 +158,7 @@ impl From<(String, V4PublishPacket)> for PublishMessage {
             qos: packet.qos().into(),
             retain: packet.retain(),
             dup: packet.dup(),
+            created_at: get_unix_ts(),
             #[cfg(feature = "v5")]
             properties: None,
         }
@@ -102,6 +178,7 @@ impl From<(String, V5PublishPacket)> for PublishMessage {
             qos: packet.qos().into(),
             retain: packet.retain(),
             dup: packet.dup(),
+            created_at: get_unix_ts(),
             properties: Some(packet.properties().to_owned()),
         }
     }
@@ -120,6 +197,7 @@ impl From<(String, V4LastWill)> for PublishMessage {
             qos: packet.qos(),
             retain: packet.retain(),
             dup: false,
+            created_at: get_unix_ts(),
             #[cfg(feature = "v5")]
             properties: None,
         }
@@ -150,6 +228,7 @@ impl From<(String, V5LastWill)> for PublishMessage {
             qos: value.qos(),
             retain: value.retain(),
             dup: false,
+            created_at: get_unix_ts(),
             properties: Some(publish_properties),
         }
     }
@@ -199,6 +278,39 @@ impl PendingPublishMessage {
 
     pub fn qos(&self) -> QoSWithPacketIdentifier {
         self.qos
+    }
+}
+
+#[cfg(all(test, feature = "v5"))]
+mod tests {
+    use super::*;
+    use mqtt_codec_kit::common::qos::QoSWithPacketIdentifier;
+
+    fn publish_with_expiry(interval: u32) -> PublishMessage {
+        let mut packet = V5PublishPacket::new(
+            TopicName::new("test").unwrap(),
+            QoSWithPacketIdentifier::Level0,
+            vec![1, 2, 3],
+        );
+        let mut properties = PublishProperties::default();
+        properties.set_message_expiry_interval(Some(interval));
+        packet.set_properties(properties);
+        ("publisher".to_owned(), packet).into()
+    }
+
+    #[test]
+    fn zero_expiry_is_delivered_once_but_not_stored() {
+        let message = publish_with_expiry(0);
+        assert!(message.expires_immediately());
+        assert!(!message.is_stale());
+    }
+
+    #[test]
+    fn expired_stored_messages_are_detected() {
+        let mut message = publish_with_expiry(1);
+        message.created_at -= 2;
+        assert!(message.is_expired());
+        assert!(message.is_stale());
     }
 }
 

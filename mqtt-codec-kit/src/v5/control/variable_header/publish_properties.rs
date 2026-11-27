@@ -24,7 +24,9 @@ pub struct PublishProperties {
     response_topic: Option<String>,
     correlation_data: Option<VarBytes>,
     user_properties: Vec<(String, String)>,
-    subscription_identifier: Option<u32>,
+    /// MQTT 5 allows a PUBLISH to carry more than one SubscriptionIdentifier when several
+    /// overlapping subscriptions match. The order is the order in which the server found them.
+    subscription_identifiers: Vec<u32>,
     content_type: Option<String>,
 }
 
@@ -64,7 +66,13 @@ impl PublishProperties {
     }
 
     pub fn set_subscription_identifier(&mut self, subscription_identifier: u32) {
-        self.subscription_identifier = Some(subscription_identifier);
+        self.subscription_identifiers = vec![subscription_identifier];
+        self.fix_total_length();
+    }
+
+    /// Replaces all subscription identifiers with the supplied set.
+    pub fn set_subscription_identifiers(&mut self, identifiers: &[u32]) {
+        self.subscription_identifiers = identifiers.to_vec();
         self.fix_total_length();
     }
 
@@ -98,7 +106,11 @@ impl PublishProperties {
     }
 
     pub fn subscription_identifier(&self) -> Option<u32> {
-        self.subscription_identifier
+        self.subscription_identifiers.first().copied()
+    }
+
+    pub fn subscription_identifiers(&self) -> &[u32] {
+        &self.subscription_identifiers
     }
 
     pub fn content_type(&self) -> &Option<String> {
@@ -127,8 +139,8 @@ impl PublishProperties {
         for (key, value) in self.user_properties.iter() {
             len += 1 + key.encoded_length() + value.encoded_length();
         }
-        if let Some(subscription_identifier) = self.subscription_identifier {
-            len += 1 + VarInt(subscription_identifier).encoded_length();
+        for identifier in &self.subscription_identifiers {
+            len += 1 + VarInt(*identifier).encoded_length();
         }
         if let Some(content_type) = &self.content_type {
             len += 1 + content_type.encoded_length();
@@ -167,9 +179,9 @@ impl Encodable for PublishProperties {
             key.encode(writer)?;
             value.encode(writer)?;
         }
-        if let Some(subscription_identifier) = self.subscription_identifier {
+        for identifier in &self.subscription_identifiers {
             writer.write_u8(PropertyType::SubscriptionIdentifier as u8)?;
-            let identifier = VarInt(subscription_identifier);
+            let identifier = VarInt(*identifier);
             identifier.encode(writer)?;
         }
         if let Some(content_type) = &self.content_type {
@@ -205,7 +217,7 @@ impl Decodable for PublishProperties {
         let mut response_topic = None;
         let mut correlation_data = None;
         let mut user_properties = Vec::new();
-        let mut subscription_identifier = None;
+        let mut subscription_identifiers = Vec::new();
         let mut content_type = None;
 
         let mut cursor = 0;
@@ -246,7 +258,7 @@ impl Decodable for PublishProperties {
                 PropertyType::SubscriptionIdentifier => {
                     let id = VarInt::decode(reader)?;
                     cursor += 1 + id.encoded_length();
-                    subscription_identifier = Some(id.0);
+                    subscription_identifiers.push(id.0);
                 }
                 PropertyType::ContentType => {
                     let typ = String::decode(reader)?;
@@ -265,7 +277,7 @@ impl Decodable for PublishProperties {
             response_topic,
             correlation_data,
             user_properties,
-            subscription_identifier,
+            subscription_identifiers,
             content_type,
         })
     }
@@ -307,11 +319,10 @@ impl Display for PublishProperties {
             }
         }
         write!(f, "]")?;
-        match &self.subscription_identifier {
-            Some(subscription_identifier) => {
-                write!(f, ", subscription_identifier: {subscription_identifier}")?
-            }
-            None => write!(f, ", subscription_identifier: None")?,
+        match self.subscription_identifiers.as_slice() {
+            [] => write!(f, ", subscription_identifier: None")?,
+            [identifier] => write!(f, ", subscription_identifier: {identifier}")?,
+            identifiers => write!(f, ", subscription_identifier: {identifiers:?}")?,
         };
         match &self.content_type {
             Some(content_type) => write!(f, ", content_type: {content_type}")?,

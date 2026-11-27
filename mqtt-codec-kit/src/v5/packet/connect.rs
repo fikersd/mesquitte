@@ -798,9 +798,7 @@ impl Encodable for LastWill {
 
     fn encoded_length(&self) -> u32 {
         self.properties.encoded_length()
-            + 2
             + self.topic.encoded_length()
-            + 2
             + self.message.encoded_length()
     }
 }
@@ -1212,7 +1210,7 @@ mod test {
 
         assert_eq!(
             packet.to_string(),
-            "{fixed_header: {packet_type: CONNECT, remaining_length: 47}, protocol_name: MQTT, protocol_level: 5, flags: {username: true, password: false, will_retain: false, will_qos: 1, will_flag: true, clean_session: false, reserved: false}, keepalive: 0, properties: {session_expiry_interval: None, receive_maximum: None}, payload: {client_identifier: test, last_will: {topic: test/topic, message: hello, qos: 1, retain: false, properties: {delay_interval: None, payload_format_indicator: None, message_expiry_interval: None, content_type: None, response_topic: None, correlation_data: None, user_properties: []}}, username: test, password: None}}"
+            "{fixed_header: {packet_type: CONNECT, remaining_length: 43}, protocol_name: MQTT, protocol_level: 5, flags: {username: true, password: false, will_retain: false, will_qos: 1, will_flag: true, clean_session: false, reserved: false}, keepalive: 0, properties: {session_expiry_interval: None, receive_maximum: None, max_packet_size: None, topic_alias_max: None, request_response_info: None, request_problem_info: None, user_properties: [], authentication_method: None, authentication_data: None}, payload: {client_identifier: test, last_will: {topic: test/topic, message: hello, qos: 1, retain: false, properties: {delay_interval: None, payload_format_indicator: None, message_expiry_interval: None, content_type: None, response_topic: None, correlation_data: None, user_properties: []}}, username: test, password: None}}"
         );
     }
 
@@ -1228,7 +1226,7 @@ mod test {
 
         assert_eq!(
             packet.to_string(),
-            "{fixed_header: {packet_type: CONNECT, remaining_length: 45}, protocol_name: MQTT, protocol_level: 5, flags: {username: true, password: false, will_retain: false, will_qos: 1, will_flag: true, clean_session: false, reserved: false}, keepalive: 0, properties: {session_expiry_interval: None, receive_maximum: None}, payload: {client_identifier: test, last_will: {topic: test/topic, message: [1, 2, 3], qos: 1, retain: false, properties: {delay_interval: None, payload_format_indicator: None, message_expiry_interval: None, content_type: None, response_topic: None, correlation_data: None, user_properties: []}}, username: test, password: None}}"
+            "{fixed_header: {packet_type: CONNECT, remaining_length: 41}, protocol_name: MQTT, protocol_level: 5, flags: {username: true, password: false, will_retain: false, will_qos: 1, will_flag: true, clean_session: false, reserved: false}, keepalive: 0, properties: {session_expiry_interval: None, receive_maximum: None, max_packet_size: None, topic_alias_max: None, request_response_info: None, request_problem_info: None, user_properties: [], authentication_method: None, authentication_data: None}, payload: {client_identifier: test, last_will: {topic: test/topic, message: [1, 2, 3], qos: 1, retain: false, properties: {delay_interval: None, payload_format_indicator: None, message_expiry_interval: None, content_type: None, response_topic: None, correlation_data: None, user_properties: []}}, username: test, password: None}}"
         );
     }
 }

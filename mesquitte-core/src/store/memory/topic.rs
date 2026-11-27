@@ -53,16 +53,33 @@ impl TopicStore for TopicMemoryStore {
         }
 
         let mut node_write_guard = current_node.write();
-        node_write_guard.topic_content.topic_filter = Some(levels.join("/"));
-        let clients = match group {
-            Some(g) => node_write_guard
-                .topic_content
-                .shared_clients
-                .entry(g.to_string())
-                .or_default(),
-            None => &mut node_write_guard.topic_content.clients,
-        };
-        clients.insert(client_id.to_string(), qos);
+        node_write_guard.topic_content.topic_filter = Some(topic_filter.to_string());
+        match group {
+            Some(g) => {
+                node_write_guard
+                    .topic_content
+                    .shared_clients
+                    .entry(g.to_string())
+                    .or_default()
+                    .insert(client_id.to_string(), qos);
+                node_write_guard
+                    .topic_content
+                    .shared_client_filters
+                    .entry(g.to_string())
+                    .or_default()
+                    .insert(client_id.to_string(), topic_filter.to_string());
+            }
+            None => {
+                node_write_guard
+                    .topic_content
+                    .clients
+                    .insert(client_id.to_string(), qos);
+                node_write_guard
+                    .topic_content
+                    .client_filters
+                    .insert(client_id.to_string(), topic_filter.to_string());
+            }
+        }
         Ok(())
     }
 
@@ -86,26 +103,38 @@ impl TopicStore for TopicMemoryStore {
             current_node = temp;
         }
 
-        match group {
-            Some(group) => {
-                if let Some(shared_clients) = current_node
-                    .write()
-                    .topic_content
-                    .shared_clients
-                    .get_mut(group)
-                {
-                    shared_clients.retain(|k, _| k != client_id);
-                    if shared_clients.is_empty() {
-                        shared_clients.remove(group);
+        {
+            let mut node = current_node.write();
+            match group {
+                Some(group) => {
+                    let remove_group = match node.topic_content.shared_clients.get_mut(group) {
+                        Some(clients) => {
+                            clients.retain(|k, _| k != client_id);
+                            clients.is_empty()
+                        }
+                        None => false,
+                    };
+                    if remove_group {
+                        node.topic_content.shared_clients.remove(group);
+                    }
+                    let remove_filters =
+                        match node.topic_content.shared_client_filters.get_mut(group) {
+                            Some(filters) => {
+                                filters.remove(client_id);
+                                filters.is_empty()
+                            }
+                            None => false,
+                        };
+                    if remove_filters {
+                        node.topic_content.shared_client_filters.remove(group);
                     }
                 }
+                None => {
+                    node.topic_content.clients.retain(|k, _| k != client_id);
+                    node.topic_content.client_filters.remove(client_id);
+                }
             }
-            None => current_node
-                .write()
-                .topic_content
-                .clients
-                .retain(|k, _| k != client_id),
-        };
+        }
 
         let need_cleanup = {
             let c = current_node.read();
@@ -136,7 +165,10 @@ struct TopicNode {
 
 impl TopicContent {
     fn is_empty(&self) -> bool {
-        self.clients.is_empty() && self.shared_clients.is_empty()
+        self.clients.is_empty()
+            && self.shared_clients.is_empty()
+            && self.client_filters.is_empty()
+            && self.shared_client_filters.is_empty()
     }
 }
 
@@ -177,5 +209,86 @@ impl TopicNode {
             contents.extend(child.read().collect_all_contents());
         }
         contents
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn keeps_shared_and_nonshared_filters_separately() {
+        let store = TopicMemoryStore::default();
+        let filter = TopicFilter::new("$share/g/sport/#").unwrap();
+        let plain = TopicFilter::new("sport/#").unwrap();
+        store
+            .subscribe("client", &filter, QualityOfService::Level1)
+            .await
+            .unwrap();
+        store
+            .subscribe("client", &plain, QualityOfService::Level0)
+            .await
+            .unwrap();
+
+        let matches = store
+            .match_topic(&TopicName::new("sport/tennis").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(matches.len(), 1);
+        let content = &matches[0];
+        assert_eq!(content.filter_for("client"), Some("sport/#"));
+        assert_eq!(
+            content.shared_filter_for("g", "client"),
+            Some("$share/g/sport/#")
+        );
+
+        store.unsubscribe("client", &plain).await.unwrap();
+        let matches = store
+            .match_topic(&TopicName::new("sport/tennis").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].filter_for("client"), None);
+        assert_eq!(
+            matches[0].shared_filter_for("g", "client"),
+            Some("$share/g/sport/#")
+        );
+    }
+
+    #[tokio::test]
+    async fn stores_the_exact_filter_for_each_subscriber() {
+        let store = TopicMemoryStore::default();
+        store
+            .subscribe(
+                "exact",
+                &TopicFilter::new("sport/tennis").unwrap(),
+                QualityOfService::Level0,
+            )
+            .await
+            .unwrap();
+        store
+            .subscribe(
+                "wildcard",
+                &TopicFilter::new("sport/+").unwrap(),
+                QualityOfService::Level1,
+            )
+            .await
+            .unwrap();
+
+        let matches = store
+            .match_topic(&TopicName::new("sport/tennis").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(matches.len(), 2);
+        assert!(
+            matches
+                .iter()
+                .any(|content| content.filter_for("exact") == Some("sport/tennis"))
+        );
+        assert!(
+            matches
+                .iter()
+                .any(|content| content.filter_for("wildcard") == Some("sport/+"))
+        );
     }
 }

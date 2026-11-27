@@ -8,9 +8,9 @@ use mqtt_codec_kit::{
         qos::QoSWithPacketIdentifier,
     },
     v4::packet::{
-        DisconnectPacket, PingrespPacket, PubackPacket, PubcompPacket, PublishPacket, PubrecPacket,
-        PubrelPacket, SubackPacket, SubscribePacket, UnsubackPacket, UnsubscribePacket,
-        VariablePacket, suback::SubscribeReturnCode,
+        PingrespPacket, PubackPacket, PubcompPacket, PublishPacket, PubrecPacket, PubrelPacket,
+        SubackPacket, SubscribePacket, UnsubackPacket, UnsubscribePacket, VariablePacket,
+        suback::SubscribeReturnCode,
     },
 };
 use tokio::{
@@ -94,18 +94,26 @@ where
 
     async fn handle_forwarded_publish(&mut self, packet: ForwardMessage) -> Result<(), Error> {
         match packet {
-            ForwardMessage::Publish(topic_filter, subscribe_qos, packet) => {
+            ForwardMessage::Publish(filters, packet) => {
                 debug!(
-                    r#"""client#{} receive forwarded packet, topic filter: {:?}, subscribe qos: {:?}, packet: {:?}"""#,
+                    r#"""client#{} receive forwarded packet, filters: {:?}, packet: {:?}"""#,
                     self.session.client_id(),
-                    topic_filter,
-                    subscribe_qos,
+                    filters,
                     packet,
                 );
-                if !self.session.subscriptions().contains(&topic_filter) {
-                    return Err(Error::Topic(topic_filter.to_string()));
+                let mut granted_qos = QualityOfService::Level0;
+                let mut matched = false;
+                for (filter, qos) in &filters {
+                    if self.session.subscriptions().contains(filter) {
+                        matched = true;
+                        granted_qos = cmp::max(granted_qos, *qos);
+                    }
                 }
-                let final_qos = cmp::min(packet.qos(), subscribe_qos);
+                if !matched {
+                    // The client may have unsubscribed while the publication was in flight.
+                    return Ok(());
+                }
+                let final_qos = cmp::min(packet.qos(), granted_qos);
                 let (p, qos) = match final_qos {
                     QualityOfService::Level0 => (None, QoSWithPacketIdentifier::Level0),
                     QualityOfService::Level1 => {
@@ -118,15 +126,20 @@ where
                     }
                 };
 
-                let publish =
+                let mut publish =
                     PublishPacket::new(packet.topic_name().clone(), qos, packet.payload());
+                // Only retained messages delivered because of a SUBSCRIBE carry RETAIN=1;
+                // ordinary forwarded publications must clear the flag (MQTT-3.3.1-3).
+                publish.set_retain(false);
                 if let Some(packet_id) = p {
+                    let mut stored = *packet;
+                    stored.set_retain(false);
                     self.global
                         .storage
                         .save_pending_publish_message(
                             self.session.client_id(),
                             packet_id,
-                            PendingPublishMessage::new(qos, *packet),
+                            PendingPublishMessage::new(qos, stored),
                         )
                         .await?;
                 }
@@ -144,7 +157,10 @@ where
                         self.session.client_id()
                     );
                 }
-                self.remove_client().await?;
+                // A reconnect takes over this session: keep the stored state for the new
+                // connection, but do not publish the Will or remove the newly installed sender.
+                self.session.set_server_disconnected();
+                self.session.suppress_will();
                 Err(Error::DupClient(self.session.client_id().to_string()))
             }
             ForwardMessage::Kick(reason) => {
@@ -181,7 +197,7 @@ where
                 self.session.client_id(),
                 topic_name
             );
-            self.writer.send(DisconnectPacket::new().into()).await?;
+            // MQTT 3.1.1 does not allow a server to send DISCONNECT; just close the socket.
             return Err(Error::ServerDisconnect);
         }
 
@@ -190,7 +206,7 @@ where
                 "client#{} invalid duplicate flag in QoS 0 publish message",
                 self.session.client_id()
             );
-            self.writer.send(DisconnectPacket::new().into()).await?;
+            // MQTT 3.1.1 does not allow a server to send DISCONNECT; just close the socket.
             return Err(Error::ServerDisconnect);
         }
 
@@ -248,35 +264,39 @@ where
             }
         }
 
+        let mut deliveries: std::collections::HashMap<
+            String,
+            (QualityOfService, Vec<(TopicFilter, QualityOfService)>),
+        > = std::collections::HashMap::new();
         let subscribes = self.global.storage.match_topic(packet.topic_name()).await?;
         for topic_content in subscribes {
-            let topic_filter = if let Some(topic_filter) = topic_content.topic_filter {
-                match TopicFilter::new(topic_filter) {
+            for (client_id, subscribe_qos, filter) in self.global.delivery_targets(&topic_content) {
+                let topic_filter = match TopicFilter::new(filter) {
                     Ok(filter) => filter,
                     Err(err) => {
                         error!("forward publish message new topic filter: {err}");
                         continue;
                     }
+                };
+                let entry = deliveries
+                    .entry(client_id)
+                    .or_insert((subscribe_qos, Vec::new()));
+                entry.0 = cmp::max(entry.0, subscribe_qos);
+                entry.1.push((topic_filter, subscribe_qos));
+            }
+        }
+
+        for (client_id, (_, filters)) in deliveries {
+            if let Some(sender) = self.global.get_sender(&client_id) {
+                if sender.is_disconnected() {
+                    warn!("client#{:?} forward channel is closed", client_id,);
+                    continue;
                 }
-            } else {
-                continue;
-            };
-            for (client_id, subscribe_qos) in topic_content.clients {
-                if let Some(sender) = self.global.get_sender(&client_id) {
-                    if sender.is_closed() {
-                        warn!("client#{:?} forward channel is closed", client_id,);
-                        continue;
-                    }
-                    if let Err(err) = sender
-                        .send(ForwardMessage::Publish(
-                            topic_filter.clone(),
-                            subscribe_qos,
-                            Box::new(packet.clone()),
-                        ))
-                        .await
-                    {
-                        error!("{} send publish: {}", client_id, err,)
-                    }
+                if let Err(err) = sender
+                    .send(ForwardMessage::Publish(filters, Box::new(packet.clone())))
+                    .await
+                {
+                    error!("{} send publish: {}", client_id, err,)
                 }
             }
         }
@@ -291,16 +311,17 @@ where
             packet.packet_identifier()
         );
 
-        if let Some(msg) = self
+        // PUBCOMP must be sent for every PUBREL, even if the packet identifier is unknown
+        // (for example after a session restart).
+        let message = self
             .global
             .storage
             .pubrel(self.session.client_id(), packet.packet_identifier())
-            .await?
-        {
-            self.writer
-                .send(PubcompPacket::new(packet.packet_identifier()).into())
-                .await?;
-
+            .await?;
+        self.writer
+            .send(PubcompPacket::new(packet.packet_identifier()).into())
+            .await?;
+        if let Some(msg) = message {
             self.forward_publish_packet(msg).await?;
         }
         Ok(())
@@ -382,22 +403,42 @@ where
         let mut return_codes = Vec::with_capacity(packet.subscribes().len());
         let mut pkts = Vec::new();
         for (filter, subscribe_qos) in packet.subscribes() {
-            if filter.is_shared() {
-                warn!("mqtt v3.x don't support shared subscription");
+            if self.global.config().is_subscription_denied(filter) {
+                debug!(
+                    "client#{} subscription to {} is not allowed",
+                    self.session.client_id(),
+                    filter
+                );
                 return_codes.push(SubscribeReturnCode::Failure);
                 continue;
             }
+            // Shared subscriptions are an MQTT 5 feature, but accepting them here lets MQTT 3.1.1
+            // clients participate in the same shared groups as MQTT 5 clients.
+            if filter.is_shared() {
+                debug!(
+                    "client#{} shared subscription {}",
+                    self.session.client_id(),
+                    filter
+                );
+            }
 
-            // TODO: config granted max qos
-            let granted_qos = subscribe_qos.to_owned();
+            // MQTT 3.1.1 has no property to report a server QoS cap, so silently grant the
+            // lowest of the requested QoS and the configured maximum.
+            let granted_qos = (*subscribe_qos).min(self.global.config().max_qos);
             self.global
                 .storage
                 .subscribe(self.session.client_id(), filter, granted_qos)
                 .await?;
             self.session.subscribe(filter.clone());
+            if filter.is_shared() {
+                // Shared subscriptions take turns receiving live publications and do not get
+                // a retained message on SUBSCRIBE.
+                return_codes.push(granted_qos.into());
+                continue;
+            }
             let retain_messages =
                 RetainMessageStore::search(self.global.storage.as_ref(), filter).await?;
-            for msg in retain_messages {
+            for retained in retain_messages {
                 let qos = match granted_qos {
                     QualityOfService::Level0 => QoSWithPacketIdentifier::Level0,
                     QualityOfService::Level1 => {
@@ -408,8 +449,23 @@ where
                     }
                 };
 
-                let mut msg = PublishPacket::new(msg.topic_name().to_owned(), qos, msg.payload());
+                let mut msg =
+                    PublishPacket::new(retained.topic_name().to_owned(), qos, retained.payload());
                 msg.set_retain(true);
+                if let QoSWithPacketIdentifier::Level1(id) | QoSWithPacketIdentifier::Level2(id) =
+                    qos
+                {
+                    // QoS 1/2 retained messages are subject to acknowledgements, so they must
+                    // be kept in the session until the client acknowledges them.
+                    self.global
+                        .storage
+                        .save_pending_publish_message(
+                            self.session.client_id(),
+                            id,
+                            PendingPublishMessage::new(qos, (*retained).clone()),
+                        )
+                        .await?;
+                }
                 pkts.push(msg);
             }
 
@@ -421,7 +477,6 @@ where
 
         for pkt in pkts {
             self.writer.send(pkt.into()).await?;
-            // TODO: store qos1/2 msg
         }
         Ok(())
     }
@@ -453,6 +508,7 @@ where
         );
 
         self.session.clear_last_will();
+        self.session.suppress_will();
         self.session.set_client_disconnected();
         Err(Error::Disconnect)
     }
@@ -482,16 +538,16 @@ where
             self.session.keep_alive(),
         );
 
-        self.writer.close().await?;
+        // The peer may have closed the socket already. Closing it is still the right thing to
+        // do, and a broken pipe here must not skip the rest of the session cleanup.
+        let _ = self.writer.close().await;
+        // Only a takeover skips the whole cleanup path. Protocol errors must still publish
+        // the Will, so they deliberately do not set server_disconnected.
         if self.session.server_disconnected() {
             return Ok(());
         }
 
-        if !self.session.disconnected() {
-            self.session.set_server_disconnected();
-        }
-
-        if !self.session.client_disconnected() {
+        if !self.session.will_suppressed() {
             self.handle_will().await?;
         }
 
@@ -502,18 +558,25 @@ where
 
         while let Ok(packet) = self.forward_rx.recv().await {
             match packet {
-                ForwardMessage::Publish(topic_filter, subscribe_qos, packet) => {
+                ForwardMessage::Publish(filters, packet) => {
                     debug!(
-                        r#"""client#{} receive forward packet: topic filter: {:?}, subscribe qos: {:?}, packet: {:?}"""#,
+                        r#"""client#{} receive forward packet: filters: {:?}, packet: {:?}"""#,
                         self.session.client_id(),
-                        topic_filter,
-                        subscribe_qos,
+                        filters,
                         packet,
                     );
-                    if !self.session.subscriptions().contains(&topic_filter) {
+                    let mut granted_qos = QualityOfService::Level0;
+                    let mut matched = false;
+                    for (filter, qos) in &filters {
+                        if self.session.subscriptions().contains(filter) {
+                            matched = true;
+                            granted_qos = cmp::max(granted_qos, *qos);
+                        }
+                    }
+                    if !matched {
                         continue;
                     }
-                    let final_qos = cmp::min(packet.qos(), subscribe_qos);
+                    let final_qos = cmp::min(packet.qos(), granted_qos);
                     let (packet_id, qos) = match final_qos {
                         QualityOfService::Level0 => continue,
                         QualityOfService::Level1 => {
@@ -522,14 +585,19 @@ where
                         }
                         QualityOfService::Level2 => {
                             let packet_id = self.session.incr_server_packet_id();
-                            (packet_id, QoSWithPacketIdentifier::Level1(packet_id))
+                            (packet_id, QoSWithPacketIdentifier::Level2(packet_id))
                         }
                     };
 
-                    let message = PendingPublishMessage::new(qos, *packet);
+                    let mut message = *packet;
+                    message.set_retain(false);
                     self.global
                         .storage
-                        .save_pending_publish_message(self.session.client_id(), packet_id, message)
+                        .save_pending_publish_message(
+                            self.session.client_id(),
+                            packet_id,
+                            PendingPublishMessage::new(qos, message),
+                        )
                         .await?;
                 }
                 ForwardMessage::Online(sender) => {
@@ -544,7 +612,10 @@ where
                         );
                     }
 
-                    self.remove_client().await?;
+                    // add_client already installed the new sender; removing it here would
+                    // leave the replacement connection unable to receive forwarded messages.
+                    self.session.set_server_disconnected();
+                    self.session.suppress_will();
                     break;
                 }
                 ForwardMessage::Kick(reason) => {
@@ -595,7 +666,9 @@ where
         T: AsyncWrite + Unpin,
         E: Encoder<VariablePacket, Error = io::Error>,
     {
-        self.handle_pending_messages().await.unwrap();
+        if let Err(err) = self.handle_pending_messages().await {
+            error!("handle pending messages: {err}");
+        }
 
         let mut keep_alive = if self.session.keep_alive() > 0 {
             let half_interval = Duration::from_millis(self.session.keep_alive() as u64 * 500);
@@ -611,10 +684,8 @@ where
                 res = self.read_rx.recv() => match res {
                     Ok(pkt) =>   {
                         if let Err(err) = self.handle_read_packet(pkt).await {
+                            // Protocol errors are abnormal disconnects; the Will must be sent.
                             error!("handle read packet: {}", err);
-                            if let Error::ServerDisconnect = err {
-                                self.session.set_server_disconnected();
-                            }
                             break;
                         }
                     },

@@ -129,7 +129,14 @@ impl DecodablePacket for PublishPacket {
     type Error = PacketError<Self>;
 
     fn decode_packet<R: Read>(reader: &mut R, fixed_header: Self::F) -> Result<Self, Self::Error> {
-        let topic_name = TopicName::decode(reader)?;
+        let raw_topic_name = String::decode(reader)?;
+        // MQTT-3.3.2-8: a PUBLISH with a Topic Alias may carry an empty Topic Name.
+        // The alias is decoded below and resolved by the server before the topic is used.
+        let topic_name = if raw_topic_name.is_empty() {
+            unsafe { TopicName::new_unchecked(raw_topic_name) }
+        } else {
+            TopicName::new(raw_topic_name)?
+        };
 
         let qos = (fixed_header.packet_type.flags() & 0b0110) >> 1;
         let packet_identifier = if qos > 0 {
@@ -317,6 +324,18 @@ mod test {
         let decoded = PublishPacket::decode(&mut decode_buf).unwrap();
 
         assert_eq!(packet, decoded);
+    }
+
+    #[test]
+    fn test_decode_empty_topic_name_with_topic_alias() {
+        // MQTT 5 allows an empty Topic Name when a Topic Alias is present.
+        let encoded = b"\x32\x08\x00\x00\x00\x01\x03\x23\x00\x01";
+        let mut decode_buf = Cursor::new(&encoded[..]);
+        let packet = PublishPacket::decode(&mut decode_buf).unwrap();
+
+        assert!(packet.topic_name().is_empty());
+        assert_eq!(packet.properties().topic_alias(), Some(1));
+        assert_eq!(packet.packet_identifier, Some(PacketIdentifier(1)));
     }
 
     #[test]
